@@ -1,0 +1,292 @@
+#!/usr/bin/env bash
+# herdr-team: start, brief, refresh and list a standard agent team in herdr.
+#
+#   herdr-team new <project>            build the team for a project
+#   herdr-team new --from-workspace     same, using the current herdr workspace's label
+#   herdr-team brief <project> [role]   resend the full role briefing (after you clear a startup prompt)
+#   herdr-team refresh [project...]     send updated roles to idle agents (default: every team)
+#   herdr-team list [project...]        show each team agent and its state
+#
+# Add --dry-run anywhere to print the herdr commands without running them.
+# Works with the bash 3.2 that ships with macOS. Needs jq.
+
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+CONF="${HERDR_TEAM_CONF:-$ROOT/team.conf}"
+ROLES_DIR="$ROOT/roles"
+HERDR="${HERDR_BIN_PATH:-herdr}"
+# Same file for the CLI and the plugin, so either can refresh teams the other started.
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/herdr-team"
+TEAMS_FILE="$STATE_DIR/teams.txt"
+DRY=0
+
+die()  { echo "herdr-team: $*" >&2; exit 1; }
+note() { echo "$*" >&2; }
+
+# ---------- herdr wrapper ----------
+
+# h <machine> <herdr args...>   ("local" means no --machine)
+h() {
+  local m=$1; shift
+  local cmd=("$HERDR")
+  if [[ $m != local ]]; then cmd+=(--machine "$m"); fi
+  cmd+=("$@")
+  # read-only commands run for real even in --dry-run
+  local ro=0
+  case "${1:-} ${2:-}" in "workspace list"|"agent get"|"agent list") ro=1 ;; esac
+  if (( DRY && !ro )); then
+    printf '[dry-run]' >&2; printf ' %q' "${cmd[@]}" >&2; echo >&2
+    echo '{"result":{"root_pane":{"pane_id":"DRY:p1"},"pane":{"pane_id":"DRY:pN"},"agent":{"state":"idle"}}}'
+  else
+    "${cmd[@]}"
+  fi
+}
+
+# ---------- config ----------
+
+ROLES=(); MACH=(); KIND=(); ARGS=()
+
+load_conf() {
+  [[ -f $CONF ]] || die "no config at $CONF"
+  local a b c rest
+  while read -r a b c rest || [[ -n ${a:-} ]]; do
+    [[ -z ${a:-} || $a == \#* || $a == @* ]] && continue
+    [[ -n ${b:-} && -n ${c:-} ]] || die "bad line in team.conf: $a $b $c"
+    [[ -f $ROLES_DIR/$a.md ]] || die "role '$a' has no file roles/$a.md"
+    ROLES+=("$a"); MACH+=("$b"); KIND+=("$c"); ARGS+=("${rest:-}")
+  done < "$CONF"
+  (( ${#ROLES[@]} )) || die "team.conf lists no agents"
+}
+
+root_for() {
+  local r
+  r=$(awk -v m="$1" '$1=="@root" && $2==m {print $3; exit}' "$CONF")
+  echo "${r:-~/Git}"
+}
+
+project_dir() {   # project_dir <machine> <project>
+  local d
+  d="$(root_for "$1")/$2"
+  if [[ $1 == local ]]; then d="${d/#\~/$HOME}"; fi
+  echo "$d"
+}
+
+machines_in_order() {
+  local seen=" " m
+  for m in "${MACH[@]}"; do
+    case $seen in *" $m "*) ;; *) seen="$seen$m "; echo "$m" ;; esac
+  done
+}
+
+check_project() {
+  [[ $1 =~ ^[a-z][a-z0-9_-]*$ ]] || die "project name must be lowercase letters, digits, - or _ (got '$1')"
+  local r n
+  for r in "${ROLES[@]}"; do
+    n="$1-$r"
+    (( ${#n} <= 32 )) || die "agent name '$n' is over 32 characters; use a shorter project name"
+  done
+}
+
+idx_of_role() {
+  local i
+  for i in "${!ROLES[@]}"; do [[ ${ROLES[$i]} == "$1" ]] && { echo "$i"; return; }; done
+  die "no role '$1' in team.conf"
+}
+
+# ---------- prompts ----------
+
+roster() {   # roster <project>
+  local i
+  echo "Team roster (herdr agent names; machine \"local\" is Bryan's Mac):"
+  for i in "${!ROLES[@]}"; do
+    echo "- $1-${ROLES[$i]}: ${ROLES[$i]} (${KIND[$i]}, machine ${MACH[$i]}, folder $(project_dir "${MACH[$i]}" "$1"))"
+  done
+}
+
+role_text() {   # role_text <role>
+  if [[ -f $ROLES_DIR/_team.md ]]; then cat "$ROLES_DIR/_team.md"; echo; fi
+  cat "$ROLES_DIR/$1.md"
+}
+
+briefing() {    # briefing <project> <idx>
+  local p=$1 i=$2
+  cat <<EOF
+You are the ${ROLES[$i]} on the "$p" team. You run in herdr as agent "$p-${ROLES[$i]}" on machine ${MACH[$i]}, in $(project_dir "${MACH[$i]}" "$p").
+
+$(role_text "${ROLES[$i]}")
+
+$(roster "$p")
+
+Reply with one line: READY $p-${ROLES[$i]}
+EOF
+}
+
+update_msg() {  # update_msg <project> <idx>
+  local p=$1 i=$2
+  cat <<EOF
+Bryan updated your role instructions for the "$p" team. Replace your earlier role instructions with the ones below. Keep the context of any task you are on.
+
+$(role_text "${ROLES[$i]}")
+
+$(roster "$p")
+
+Reply with one line: UPDATED $p-${ROLES[$i]}
+EOF
+}
+
+agent_state() {  # agent_state <machine> <name>  -> idle|done|working|blocked|unknown|missing
+  local out
+  if ! out=$(h "$1" agent get "$2" 2>/dev/null); then echo missing; return; fi
+  jq -r '[.. | objects | (.state?, .status?) | strings
+          | select(. == "idle" or . == "done" or . == "working" or . == "blocked" or . == "unknown")]
+         | first // "unknown"' <<<"$out"
+}
+
+remember_team() {
+  (( DRY )) && return 0
+  mkdir -p "$STATE_DIR"
+  touch "$TEAMS_FILE"
+  grep -qx "$1" "$TEAMS_FILE" || echo "$1" >> "$TEAMS_FILE"
+}
+
+known_teams() {
+  [[ -f $TEAMS_FILE ]] && grep -v '^$' "$TEAMS_FILE" || true
+}
+
+# ---------- commands ----------
+
+start_agent() {  # start_agent <machine> <project> <idx> <pane>  -> 0 started+briefed, 1 waiting for Bryan
+  local m=$1 p=$2 i=$3 pane=$4
+  local name="$p-${ROLES[$i]}" extra=() ok=1
+  read -r -a extra <<< "${ARGS[$i]}" || true
+  (( DRY )) || sleep 1   # let the new shell reach its prompt
+  if (( ${#extra[@]} )); then
+    h "$m" agent start "$name" --kind "${KIND[$i]}" --pane "$pane" --timeout 60000 -- "${extra[@]}" >/dev/null || ok=0
+  else
+    h "$m" agent start "$name" --kind "${KIND[$i]}" --pane "$pane" --timeout 60000 >/dev/null || ok=0
+  fi
+  if (( ok )) && h "$m" agent prompt "$name" "$(briefing "$p" "$i")" >/dev/null; then
+    if (( DRY )); then note "  would start $name on $m"; else note "  started $name on $m ($pane)"; fi
+    return 0
+  fi
+  note "  $name on $m ($pane) is waiting at a startup prompt (folder trust or sign-in?)"
+  return 1
+}
+
+cmd_new() {
+  local p=${1:-}
+  if [[ $p == --from-workspace ]]; then
+    [[ -n ${HERDR_WORKSPACE_ID:-} ]] || die "--from-workspace only works inside herdr"
+    p=$(h local workspace list | jq -r --arg w "$HERDR_WORKSPACE_ID" \
+        '[.. | objects | select((.workspace_id? // .id?) == $w) | (.label?, .name?) | strings] | first // empty')
+    [[ -n $p ]] || die "couldn't read this workspace's label; run: herdr-team new <project>"
+    p=$(echo "$p" | tr '[:upper:]' '[:lower:]' | tr ' ' '-')
+  fi
+  if [[ -z $p ]]; then
+    [[ -t 0 ]] || die "usage: herdr-team new <project>"
+    read -r -p "Project name (folder name under each machine's repo root): " p
+  fi
+  check_project "$p"
+  note "Building the $p team..."
+
+  local waiting=() machines=() m dir ws i k target dirn pane
+  while read -r m; do machines+=("$m"); done < <(machines_in_order)
+  for m in "${machines[@]}"; do
+    dir=$(project_dir "$m" "$p")
+    note "- $m: new workspace '$p' in $dir"
+    ws=$(h "$m" workspace create --cwd "$dir" --label "$p" --no-focus) || die "couldn't create the workspace on $m (does $dir exist there?)"
+    local panes=()
+    panes+=("$(jq -r '.result.root_pane.pane_id' <<<"$ws")")
+    k=0
+    for i in "${!ROLES[@]}"; do
+      [[ ${MACH[$i]} == "$m" ]] || continue
+      if (( k > 0 )); then
+        # grid: second agent to the right, then stack down the left and right columns in turn
+        if (( k == 1 )); then target=${panes[0]}; dirn=right
+        else target=${panes[$(( (k - 2) % 2 ))]}; dirn=down; fi
+        pane=$(h "$m" pane split "$target" --direction "$dirn" --cwd "$dir" --no-focus | jq -r '.result.pane.pane_id')
+        panes+=("$pane")
+      fi
+      start_agent "$m" "$p" "$i" "${panes[$k]}" || waiting+=("${ROLES[$i]}")
+      k=$((k + 1))
+    done
+  done
+
+  remember_team "$p"
+  note "Done."
+  if (( ${#waiting[@]} )); then
+    note "These agents are waiting for you: ${waiting[*]}"
+    note "Clear the prompt in each pane, then run: herdr-team brief $p <role>"
+  fi
+}
+
+cmd_brief() {
+  local p=${1:-}; [[ -n $p ]] || die "usage: herdr-team brief <project> [role]"
+  check_project "$p"
+  local list=() i name st
+  if [[ -n ${2:-} ]]; then list=("$(idx_of_role "$2")"); else list=("${!ROLES[@]}"); fi
+  for i in "${list[@]}"; do
+    name="$p-${ROLES[$i]}"
+    st=$(agent_state "${MACH[$i]}" "$name")
+    case $st in
+      idle|done) h "${MACH[$i]}" agent prompt "$name" "$(briefing "$p" "$i")" >/dev/null && note "briefed $name" ;;
+      *) note "skipped $name: $st" ;;
+    esac
+  done
+}
+
+cmd_refresh() {
+  local projects=() p i name st
+  if (( $# )); then projects=("$@"); else
+    while read -r p; do [[ -n $p ]] && projects+=("$p"); done < <(known_teams)
+  fi
+  (( ${#projects[@]} )) || die "no teams recorded yet; name one: herdr-team refresh <project>"
+  for p in "${projects[@]}"; do
+    note "$p:"
+    for i in "${!ROLES[@]}"; do
+      name="$p-${ROLES[$i]}"
+      st=$(agent_state "${MACH[$i]}" "$name")
+      case $st in
+        idle|done) h "${MACH[$i]}" agent prompt "$name" "$(update_msg "$p" "$i")" >/dev/null && note "  updated $name" ;;
+        missing)   note "  skipped $name: not running" ;;
+        *)         note "  skipped $name: $st, try again when it's idle" ;;
+      esac
+    done
+  done
+}
+
+cmd_list() {
+  local projects=() p i
+  if (( $# )); then projects=("$@"); else
+    while read -r p; do [[ -n $p ]] && projects+=("$p"); done < <(known_teams)
+  fi
+  (( ${#projects[@]} )) || die "no teams recorded yet"
+  for p in "${projects[@]}"; do
+    echo "$p:"
+    for i in "${!ROLES[@]}"; do
+      printf '  %-34s %-16s %s\n' "$p-${ROLES[$i]}" "${MACH[$i]}" "$(agent_state "${MACH[$i]}" "$p-${ROLES[$i]}")"
+    done
+  done
+}
+
+# ---------- main ----------
+
+args=()
+for a in "$@"; do
+  if [[ $a == --dry-run ]]; then DRY=1; else args+=("$a"); fi
+done
+set -- ${args[@]+"${args[@]}"}
+
+command -v jq >/dev/null || die "needs jq (brew install jq)"
+(( DRY )) || command -v "$HERDR" >/dev/null || die "can't find herdr"
+load_conf
+
+sub=${1:-help}; shift || true
+case $sub in
+  new)     cmd_new "$@" ;;
+  brief)   cmd_brief "$@" ;;
+  refresh) cmd_refresh "$@" ;;
+  list)    cmd_list "$@" ;;
+  *)       sed -n '2,11p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' ;;
+esac

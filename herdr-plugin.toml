@@ -1,0 +1,21 @@
+id = "ykbryan.team"
+name = "herdr-team"
+description = "Start Bryan's standard agent team for a project, and push role updates to running teams."
+version = "0.1.0"
+min_herdr_version = "0.9.5"
+
+# Builds the team for the project named by the current workspace's label.
+# Run it from a workspace labelled with the project's folder name, e.g. "ai-gateway".
+[[actions]]
+id = "new"
+title = "Start team for this workspace's project"
+contexts = ["workspace"]
+command = ["sh", "-c", "exec \"$HERDR_PLUGIN_ROOT/bin/herdr-team\" new --from-workspace"]
+
+# Sends the current roles/*.md to every idle agent in every team this plugin started.
+# Busy agents are skipped; run it again later for those.
+[[actions]]
+id = "refresh"
+title = "Send updated roles to running teams"
+contexts = ["workspace"]
+command = ["sh", "-c", "exec \"$HERDR_PLUGIN_ROOT/bin/herdr-team\" refresh"]
